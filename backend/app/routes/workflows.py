@@ -18,8 +18,9 @@ from app.agents import (
     SkeletonGeneratorAgent,
     ParameterFillerAgent,
     QARepairAgent,
+    PromptOptimizerAgent,
 )
-from app.validation import validate_workflow
+from app.validation import validate_workflow, validate_workflow_advanced
 from app.config import settings
 import logging
 import json
@@ -63,12 +64,25 @@ async def run_workflow_pipeline(
         agent_d = SkeletonGeneratorAgent(llm_client, kb_client)
         agent_e = ParameterFillerAgent(llm_client, kb_client)
         agent_f = QARepairAgent(llm_client)
+        agent_g = PromptOptimizerAgent(llm_client)
 
         if not skip_to_skeleton:
+            # Agent G: Optimize Prompt
+            logger.info(f"[Workflow {workflow_id}] Running Agent G: Prompt Optimizer")
+            optimization_result = await agent_g.optimize(
+                workflow_gen.user_prompt,
+                workflow_gen.recipe_type
+            )
+            workflow_gen.optimized_prompt = optimization_result["optimized_prompt"]
+            workflow_gen.prompt_confidence = int(optimization_result["confidence"] * 100)
+            db.commit()
+
+            # Use optimized prompt for downstream agents
+            effective_prompt = optimization_result["optimized_prompt"]
             # Agent A: Parse Intent
             logger.info(f"[Workflow {workflow_id}] Running Agent A: Intent Parser")
             parsed_intent = await agent_a.parse(
-                workflow_gen.user_prompt,
+                effective_prompt,
                 workflow_gen.recipe_type
             )
             workflow_gen.parsed_intent = parsed_intent.model_dump()
@@ -77,8 +91,12 @@ async def run_workflow_pipeline(
 
             # Agent B: Select Nodes
             logger.info(f"[Workflow {workflow_id}] Running Agent B: Node Selector")
-            node_plan = await agent_b.select_nodes(parsed_intent)
+            node_selection_result = await agent_b.select_nodes(parsed_intent)
+            node_plan = node_selection_result["node_plan"]
             workflow_gen.node_plan = node_plan.model_dump()
+            workflow_gen.template_used = node_selection_result.get("template_used")
+            if node_selection_result.get("template_confidence"):
+                workflow_gen.template_confidence = int(node_selection_result["template_confidence"] * 100)
             workflow_gen.status = WorkflowStatus.PLAN_CREATED
             db.commit()
 
@@ -118,31 +136,76 @@ async def run_workflow_pipeline(
         workflow_gen.status = WorkflowStatus.PARAMETERS_FILLED
         db.commit()
 
-        # Validate workflow
-        logger.info(f"[Workflow {workflow_id}] Validating workflow")
-        is_valid, errors = validate_workflow(filled_workflow)
+        # Validate workflow with advanced validator
+        logger.info(f"[Workflow {workflow_id}] Validating workflow with advanced validator")
+        validation_result = validate_workflow_advanced(filled_workflow)
 
-        if not is_valid:
-            logger.warning(f"[Workflow {workflow_id}] Validation failed, running Agent F")
-            workflow_gen.validation_errors = errors
+        workflow_gen.health_score = validation_result["health_score"]
+        workflow_gen.required_credentials = validation_result.get("required_credentials", [])
+
+        is_valid = validation_result["is_valid"]
+        errors = validation_result["errors"]
+        warnings = validation_result["warnings"]
+
+        if not is_valid or validation_result["health_score"] < 70:
+            logger.warning(
+                f"[Workflow {workflow_id}] Validation issues detected "
+                f"(health: {validation_result['health_score']}/100), running Agent F"
+            )
+            workflow_gen.validation_errors = {
+                "errors": errors,
+                "warnings": warnings,
+                "suggestions": validation_result["suggestions"]
+            }
             workflow_gen.status = WorkflowStatus.VALIDATION_FAILED
             db.commit()
 
-            # Agent F: Repair
+            # Agent F: Validate and suggest improvements
             max_attempts = 3
             for attempt in range(1, max_attempts + 1):
-                repaired = await agent_f.repair(filled_workflow, errors, attempt)
-                is_valid, errors = validate_workflow(repaired)
+                # Use enhanced Agent F with advanced validation
+                f_result = await agent_f.validate_and_suggest(filled_workflow)
 
-                if is_valid:
-                    filled_workflow = repaired
-                    workflow_gen.final_workflow_json = filled_workflow.model_dump()
-                    workflow_gen.repair_attempts = attempt
-                    break
+                if f_result["is_valid"] and f_result["health_score"] >= 70:
+                    # If Agent F has suggestions, apply them via repair
+                    if f_result.get("suggestions"):
+                        repaired = await agent_f.repair(
+                            filled_workflow,
+                            f_result["errors"] + f_result["warnings"],
+                            attempt
+                        )
+                        # Re-validate repaired workflow
+                        revalidation = validate_workflow_advanced(repaired)
+                        if revalidation["is_valid"] and revalidation["health_score"] >= 70:
+                            filled_workflow = repaired
+                            workflow_gen.final_workflow_json = filled_workflow.model_dump()
+                            workflow_gen.health_score = revalidation["health_score"]
+                            workflow_gen.repair_attempts = attempt
+                            break
+                    else:
+                        # Already valid, just update health score
+                        workflow_gen.health_score = f_result["health_score"]
+                        break
+                else:
+                    # Try repair
+                    repaired = await agent_f.repair(filled_workflow, f_result["errors"], attempt)
+                    revalidation = validate_workflow_advanced(repaired)
 
-            if not is_valid:
+                    if revalidation["is_valid"] and revalidation["health_score"] >= 70:
+                        filled_workflow = repaired
+                        workflow_gen.final_workflow_json = filled_workflow.model_dump()
+                        workflow_gen.health_score = revalidation["health_score"]
+                        workflow_gen.repair_attempts = attempt
+                        break
+
+            # Final validation check
+            final_validation = validate_workflow_advanced(filled_workflow)
+            if not final_validation["is_valid"] or final_validation["health_score"] < 60:
                 workflow_gen.status = WorkflowStatus.FAILED
-                workflow_gen.error_message = f"Validation failed after {max_attempts} repair attempts"
+                workflow_gen.error_message = (
+                    f"Validation failed after {max_attempts} repair attempts. "
+                    f"Health score: {final_validation['health_score']}/100"
+                )
                 db.commit()
                 return
 
@@ -267,7 +330,13 @@ async def get_workflow_status(
         status=workflow_gen.status.value,
         created_at=workflow_gen.created_at,
         updated_at=workflow_gen.updated_at,
+        optimized_prompt=workflow_gen.optimized_prompt,
+        prompt_confidence=workflow_gen.prompt_confidence,
+        template_used=workflow_gen.template_used,
+        template_confidence=workflow_gen.template_confidence,
         human_readable_plan=workflow_gen.human_readable_plan,
+        health_score=workflow_gen.health_score,
+        required_credentials=workflow_gen.required_credentials,
         final_workflow_json=workflow_gen.final_workflow_json,
         n8n_workflow_id=workflow_gen.n8n_workflow_id,
         error_message=workflow_gen.error_message
@@ -307,6 +376,105 @@ async def activate_workflow(
     return {"message": "Workflow activated", "n8n_workflow_id": workflow_gen.n8n_workflow_id}
 
 
+@router.post("/plan", response_model=WorkflowStatusResponse)
+async def plan_workflow(
+    request: WorkflowGenerateRequest,
+    db: Session = Depends(get_db)
+):
+    """
+    Generate only a plan (G→A→B→C) without building the full workflow.
+    Useful for getting user approval before committing resources.
+    """
+    logger.info(f"Received workflow planning request: {request.prompt[:100]}")
+
+    # Create database record
+    workflow_gen = WorkflowGeneration(
+        user_prompt=request.prompt,
+        recipe_type=request.recipe_type,
+        status=WorkflowStatus.INTENT_PARSED
+    )
+    db.add(workflow_gen)
+    db.commit()
+    db.refresh(workflow_gen)
+
+    try:
+        # Initialize clients and agents
+        llm_client = get_llm_client()
+        kb_client = get_kb_client()
+
+        agent_a = IntentParserAgent(llm_client)
+        agent_b = NodeSelectorAgent(llm_client, kb_client)
+        agent_c = HumanReadablePlannerAgent(llm_client)
+        agent_g = PromptOptimizerAgent(llm_client)
+
+        # Agent G: Optimize Prompt
+        logger.info(f"[Plan {workflow_gen.id}] Running Agent G: Prompt Optimizer")
+        optimization_result = await agent_g.optimize(
+            workflow_gen.user_prompt,
+            workflow_gen.recipe_type
+        )
+        workflow_gen.optimized_prompt = optimization_result["optimized_prompt"]
+        workflow_gen.prompt_confidence = int(optimization_result["confidence"] * 100)
+        db.commit()
+
+        effective_prompt = optimization_result["optimized_prompt"]
+
+        # Agent A: Parse Intent
+        logger.info(f"[Plan {workflow_gen.id}] Running Agent A: Intent Parser")
+        parsed_intent = await agent_a.parse(
+            effective_prompt,
+            workflow_gen.recipe_type
+        )
+        workflow_gen.parsed_intent = parsed_intent.model_dump()
+        workflow_gen.status = WorkflowStatus.INTENT_PARSED
+        db.commit()
+
+        # Agent B: Select Nodes
+        logger.info(f"[Plan {workflow_gen.id}] Running Agent B: Node Selector")
+        node_selection_result = await agent_b.select_nodes(parsed_intent)
+        node_plan = node_selection_result["node_plan"]
+        workflow_gen.node_plan = node_plan.model_dump()
+        workflow_gen.template_used = node_selection_result.get("template_used")
+        if node_selection_result.get("template_confidence"):
+            workflow_gen.template_confidence = int(node_selection_result["template_confidence"] * 100)
+        workflow_gen.status = WorkflowStatus.PLAN_CREATED
+        db.commit()
+
+        # Agent C: Create Human-Readable Plan
+        logger.info(f"[Plan {workflow_gen.id}] Running Agent C: Planner")
+        human_plan = await agent_c.create_plan(node_plan)
+        workflow_gen.human_readable_plan = human_plan.summary
+        workflow_gen.status = WorkflowStatus.AWAITING_CONFIRMATION
+        db.commit()
+
+        logger.info(f"[Plan {workflow_gen.id}] Planning complete - awaiting user decision")
+
+        return WorkflowStatusResponse(
+            workflow_id=workflow_gen.id,
+            status=workflow_gen.status.value,
+            created_at=workflow_gen.created_at,
+            updated_at=workflow_gen.updated_at,
+            optimized_prompt=workflow_gen.optimized_prompt,
+            prompt_confidence=workflow_gen.prompt_confidence,
+            template_used=workflow_gen.template_used,
+            template_confidence=workflow_gen.template_confidence,
+            human_readable_plan=workflow_gen.human_readable_plan,
+            health_score=None,  # Not calculated in planning mode
+            required_credentials=None,  # Not calculated in planning mode
+            final_workflow_json=None,
+            n8n_workflow_id=None,
+            error_message=None
+        )
+
+    except Exception as e:
+        logger.error(f"[Plan {workflow_gen.id}] Planning failed: {e}", exc_info=True)
+        workflow_gen.status = WorkflowStatus.FAILED
+        workflow_gen.error_message = str(e)
+        db.commit()
+
+        raise HTTPException(status_code=500, detail=f"Planning failed: {str(e)}")
+
+
 @router.get("/", response_model=List[WorkflowStatusResponse])
 async def list_workflows(
     skip: int = 0,
@@ -326,7 +494,13 @@ async def list_workflows(
             status=w.status.value,
             created_at=w.created_at,
             updated_at=w.updated_at,
+            optimized_prompt=w.optimized_prompt,
+            prompt_confidence=w.prompt_confidence,
+            template_used=w.template_used,
+            template_confidence=w.template_confidence,
             human_readable_plan=w.human_readable_plan,
+            health_score=w.health_score,
+            required_credentials=w.required_credentials,
             final_workflow_json=w.final_workflow_json,
             n8n_workflow_id=w.n8n_workflow_id,
             error_message=w.error_message

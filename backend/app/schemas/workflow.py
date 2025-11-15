@@ -37,7 +37,13 @@ class WorkflowStatusResponse(BaseModel):
     status: str
     created_at: datetime
     updated_at: Optional[datetime] = None
+    optimized_prompt: Optional[str] = None
+    prompt_confidence: Optional[int] = None  # 0-100
+    template_used: Optional[str] = None
+    template_confidence: Optional[int] = None  # 0-100
     human_readable_plan: Optional[str] = None
+    health_score: Optional[int] = None  # 0-100
+    required_credentials: Optional[List[str]] = None
     final_workflow_json: Optional[Dict[str, Any]] = None
     n8n_workflow_id: Optional[str] = None
     error_message: Optional[str] = None

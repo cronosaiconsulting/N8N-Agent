@@ -83,8 +83,10 @@ Thumbs.db
 *.bin
 *.safetensors
 *.gguf
-models/
-weights/
+/models/
+/weights/
+**/ml_models/
+**/model_weights/
 
 # Secrets and credentials
 credentials.json

@@ -1,0 +1,9 @@
+{
+  "model_name": "moonshotai/kimi-k2-thinking",
+  "model_path": "/models/kimi-k2",
+  "tensor_parallel_size": 1,
+  "max_model_len": 8192,
+  "dtype": "auto",
+  "trust_remote_code": true,
+  "gpu_memory_utilization": 0.9
+}

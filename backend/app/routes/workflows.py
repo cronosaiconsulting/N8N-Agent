@@ -74,7 +74,7 @@ async def run_workflow_pipeline(
                 workflow_gen.recipe_type
             )
             workflow_gen.optimized_prompt = optimization_result["optimized_prompt"]
-            workflow_gen.prompt_confidence = int(optimization_result["confidence"] * 100)
+            workflow_gen.prompt_confidence = round(optimization_result["confidence"] * 100)
             db.commit()
 
             # Use optimized prompt for downstream agents
@@ -96,7 +96,7 @@ async def run_workflow_pipeline(
             workflow_gen.node_plan = node_plan.model_dump()
             workflow_gen.template_used = node_selection_result.get("template_used")
             if node_selection_result.get("template_confidence"):
-                workflow_gen.template_confidence = int(node_selection_result["template_confidence"] * 100)
+                workflow_gen.template_confidence = round(node_selection_result["template_confidence"] * 100)
             workflow_gen.status = WorkflowStatus.PLAN_CREATED
             db.commit()
 
@@ -325,6 +325,12 @@ async def get_workflow_status(
     if not workflow_gen:
         raise HTTPException(status_code=404, detail="Workflow not found")
 
+    # Defensive type checking for required_credentials
+    creds = workflow_gen.required_credentials
+    if creds is not None and not isinstance(creds, list):
+        logger.warning(f"Workflow {workflow_id}: required_credentials is not a list, resetting to empty")
+        creds = []
+
     return WorkflowStatusResponse(
         workflow_id=workflow_gen.id,
         status=workflow_gen.status.value,
@@ -336,7 +342,7 @@ async def get_workflow_status(
         template_confidence=workflow_gen.template_confidence,
         human_readable_plan=workflow_gen.human_readable_plan,
         health_score=workflow_gen.health_score,
-        required_credentials=workflow_gen.required_credentials,
+        required_credentials=creds,
         final_workflow_json=workflow_gen.final_workflow_json,
         n8n_workflow_id=workflow_gen.n8n_workflow_id,
         error_message=workflow_gen.error_message
@@ -414,7 +420,7 @@ async def plan_workflow(
             workflow_gen.recipe_type
         )
         workflow_gen.optimized_prompt = optimization_result["optimized_prompt"]
-        workflow_gen.prompt_confidence = int(optimization_result["confidence"] * 100)
+        workflow_gen.prompt_confidence = round(optimization_result["confidence"] * 100)
         db.commit()
 
         effective_prompt = optimization_result["optimized_prompt"]
@@ -436,7 +442,7 @@ async def plan_workflow(
         workflow_gen.node_plan = node_plan.model_dump()
         workflow_gen.template_used = node_selection_result.get("template_used")
         if node_selection_result.get("template_confidence"):
-            workflow_gen.template_confidence = int(node_selection_result["template_confidence"] * 100)
+            workflow_gen.template_confidence = round(node_selection_result["template_confidence"] * 100)
         workflow_gen.status = WorkflowStatus.PLAN_CREATED
         db.commit()
 
@@ -488,8 +494,15 @@ async def list_workflows(
         WorkflowGeneration.created_at.desc()
     ).offset(skip).limit(limit).all()
 
-    return [
-        WorkflowStatusResponse(
+    results = []
+    for w in workflows:
+        # Defensive type checking for required_credentials
+        creds = w.required_credentials
+        if creds is not None and not isinstance(creds, list):
+            logger.warning(f"Workflow {w.id}: required_credentials is not a list, resetting to empty")
+            creds = []
+
+        results.append(WorkflowStatusResponse(
             workflow_id=w.id,
             status=w.status.value,
             created_at=w.created_at,
@@ -500,10 +513,10 @@ async def list_workflows(
             template_confidence=w.template_confidence,
             human_readable_plan=w.human_readable_plan,
             health_score=w.health_score,
-            required_credentials=w.required_credentials,
+            required_credentials=creds,
             final_workflow_json=w.final_workflow_json,
             n8n_workflow_id=w.n8n_workflow_id,
             error_message=w.error_message
-        )
-        for w in workflows
-    ]
+        ))
+
+    return results

@@ -4,19 +4,71 @@ This document explains how the n8n AI Workflow Builder transforms natural langua
 
 ## Overview
 
-The pipeline consists of 6 AI agents working in sequence:
+The pipeline consists of 7 AI agents working in sequence, with 8nodes-inspired enhancements:
 
 ```
-User Input → Agent A → Agent B → Agent C → [User Confirmation] → Agent D → Agent E → Validation → [Agent F if needed] → n8n Staging → Activation
+User Input → Agent G (Optimize) → Agent A (Parse) → Agent B (Select + Template) → Agent C (Plan) → [User Confirmation] → Agent D (Skeleton) → Agent E (Parameters) → Advanced Validation → [Agent F if needed] → n8n Staging → Activation
 ```
+
+### Key Enhancements (8nodes-inspired)
+
+1. **Agent G: Prompt Optimizer** - Refines vague prompts into detailed specifications
+2. **Template Library** - Matches common patterns to pre-built workflows
+3. **Advanced Validation** - Comprehensive checks with health scoring (0-100)
+4. **Planning Mode** - Generate plan only (G→A→B→C) for user approval
+5. **Health-Based Repair** - Agent F triggers on health < 70, not just errors
 
 ## Pipeline Stages
+
+### Stage 0: Prompt Optimization (Agent G) - NEW
+
+**Purpose**: Transform vague user prompts into detailed, actionable specifications
+
+**Input**: Raw user prompt
+```
+"send email daily"
+```
+
+**Process**:
+1. LLM analyzes prompt for missing details
+2. Makes reasonable assumptions based on common patterns
+3. Adds context and clarifications
+4. Provides confidence score
+
+**Output**: Optimization result
+```json
+{
+  "optimized_prompt": "Create a workflow that triggers every day at 9 AM UTC, fetches new items from a data source (to be specified), and sends a summary email to a recipient using an email service. Include error handling for email failures.",
+  "clarifications": [
+    "Assumed 9 AM UTC as default time (user should specify)",
+    "Assumed email service needs to be configured",
+    "Assumed summary format is needed"
+  ],
+  "confidence": 0.6,
+  "key_requirements": ["daily schedule", "data fetching", "email sending"],
+  "suggested_recipe_type": "email_automation"
+}
+```
+
+**Agent Location**: `backend/app/agents/agent_g_prompt_optimizer.py`
+
+**Key Features**:
+- Identifies missing details (trigger timing, services, data formats)
+- Makes reasonable assumptions based on best practices
+- Documents all assumptions as clarifications
+- Provides confidence score (0.0-1.0)
+- Suggests appropriate recipe type
+
+**Downstream Impact**:
+- Optimized prompt is used by all subsequent agents
+- Higher quality inputs → better workflow generation
+- Reduces ambiguity-related failures
 
 ### Stage 1: Intent Parsing (Agent A)
 
 **Purpose**: Convert natural language to structured data
 
-**Input**: Raw user prompt
+**Input**: Optimized prompt from Agent G (or raw prompt if Agent G skipped)
 ```
 "Send me a Slack message every day at 9 AM with my unread Gmail count"
 ```
@@ -49,64 +101,85 @@ User Input → Agent A → Agent B → Agent C → [User Confirmation] → Agent
 - Handles vague descriptions
 - Extracts timing and conditions
 
-### Stage 2: Node Selection (Agent B)
+### Stage 2: Node Selection with Template Matching (Agent B) - ENHANCED
 
-**Purpose**: Choose appropriate n8n nodes based on intent
+**Purpose**: Choose appropriate n8n nodes based on intent, with template matching for common patterns
 
 **Input**: ParsedIntent from Agent A
 
 **Process**:
-1. Query vector database for relevant n8n nodes
-2. LLM selects appropriate node types
-3. Defines connections between nodes
+1. **Try template matching first** (NEW)
+   - Compare intent against template library
+   - Calculate match score based on triggers (30%), actions (40%), services (30%)
+   - If confidence ≥ 75%: Use template directly
+   - If confidence ≥ 60%: Use template as reference
+2. **LLM node selection** (with optional template context)
+   - Query vector database for relevant n8n nodes
+   - LLM selects appropriate node types
+   - Defines connections between nodes
+
+**Template Matching** (NEW):
+- Built-in templates: Daily Email Digest, Slack Notification, Data Sync, Webhook to Email, RSS to Slack
+- Custom templates loaded from `backend/app/templates/library/`
+- Weighted scoring algorithm for match quality
+- High-confidence matches save generation time
 
 **RAG (Retrieval-Augmented Generation)**:
 - Searches Qdrant for relevant node documentation
 - Top-5 most relevant nodes retrieved
 - Documentation included in LLM context
 
-**Output**: NodePlan
+**Output**: Node selection result (NEW FORMAT)
 ```json
 {
-  "nodes": [
-    {
-      "id": "trigger",
-      "type": "n8n-nodes-base.scheduleTrigger",
-      "role": "trigger",
-      "operation": "schedule"
-    },
-    {
-      "id": "gmail",
-      "type": "n8n-nodes-base.gmail",
-      "role": "action",
-      "operation": "getAll"
-    },
-    {
-      "id": "count",
-      "type": "n8n-nodes-base.code",
-      "role": "transform"
-    },
-    {
-      "id": "slack",
-      "type": "n8n-nodes-base.slack",
-      "role": "action",
-      "operation": "postMessage"
-    }
-  ],
-  "edges": [
-    {"from": "trigger", "to": "gmail"},
-    {"from": "gmail", "to": "count"},
-    {"from": "count", "to": "slack"}
-  ]
+  "node_plan": {
+    "nodes": [
+      {
+        "id": "trigger",
+        "type": "n8n-nodes-base.scheduleTrigger",
+        "role": "trigger",
+        "operation": "schedule"
+      },
+      {
+        "id": "gmail",
+        "type": "n8n-nodes-base.gmail",
+        "role": "action",
+        "operation": "getAll"
+      },
+      {
+        "id": "count",
+        "type": "n8n-nodes-base.code",
+        "role": "transform"
+      },
+      {
+        "id": "slack",
+        "type": "n8n-nodes-base.slack",
+        "role": "action",
+        "operation": "postMessage"
+      }
+    ],
+    "edges": [
+      {"from": "trigger", "to": "gmail"},
+      {"from": "gmail", "to": "count"},
+      {"from": "count", "to": "slack"}
+    ]
+  },
+  "template_used": "Daily Email Digest",
+  "template_confidence": 0.82,
+  "customization_needed": ["schedule_time", "recipients", "data_source"]
 }
 ```
 
 **Agent Location**: `backend/app/agents/agent_b_node_selector.py`
 
-**Key Features**:
+**Key Features** (ENHANCED):
+- **Template-first approach** for proven patterns (NEW)
+- **Weighted match scoring** (triggers 30%, actions 40%, services 30%) (NEW)
+- **5 built-in templates** for common use cases (NEW)
 - RAG over n8n documentation
 - Semantic search for node selection
 - Considers node compatibility
+- **Returns template metadata** for transparency (NEW)
 
 ### Stage 3: Human-Readable Planning (Agent C)
 
@@ -294,58 +367,100 @@ Example node parameters:
 - Credential name resolution
 - Operation-specific configuration
 
-### Stage 7: Validation
+### Stage 7: Advanced Validation - ENHANCED
 
-**Purpose**: Ensure workflow is valid n8n JSON
+**Purpose**: Comprehensive workflow quality assurance with health scoring
 
 **Process**:
-1. Check required fields exist
-2. Validate node IDs are unique
-3. Verify connections reference valid nodes
-4. Check parameter types
+1. **Topology Validation** (NEW)
+   - Check for cycles (infinite loops)
+   - Verify all nodes are reachable from triggers
+   - Detect dangling nodes (no inputs/outputs)
+2. **Expression Validation** (NEW)
+   - Validate n8n expression syntax (`{{ $json["field"] }}`)
+   - Check for null-safety issues
+   - Verify variable references
+3. **Credential Detection** (NEW)
+   - Identify required credentials by node type
+   - Warn about missing authentication
+4. **Best Practices Check** (NEW)
+   - Error handling nodes present
+   - Retry logic for API calls
+   - Descriptive node names
+5. **Basic Validation** (Existing)
+   - Required fields exist
+   - Node IDs unique
+   - Connections valid
+   - Parameter types correct
 
-**Validation Rules**:
-- ✓ Workflow has a name
-- ✓ At least one node exists
-- ✓ All nodes have: id, name, type, position, parameters
-- ✓ All connection references point to existing nodes
-- ✓ No duplicate node IDs
+**Health Score Calculation** (NEW):
+- Base score: 100
+- Penalties: -20 per error, -5 per warning, -2 per suggestion
+- Bonuses: +5 for error handling, +5 for retry logic, +3 for good docs
+- Range: 0-100
 
-**Validator Location**: `backend/app/validation/workflow_validator.py`
+**Output**:
+```json
+{
+  "is_valid": true,
+  "errors": [],
+  "warnings": ["No error handling node detected"],
+  "suggestions": ["Add retry logic for HTTP requests"],
+  "health_score": 87,
+  "required_credentials": ["gmail_oauth2", "slack_api"]
+}
+```
 
-**If Validation Passes**: Proceed to staging
+**Validator Location**: `backend/app/validation/advanced_validator.py`
 
-**If Validation Fails**: Go to Agent F
+**If Health Score ≥ 70**: Proceed to staging
 
-### Stage 8: QA/Repair (Agent F) - If Needed
+**If Health Score < 70**: Go to Agent F for improvement
 
-**Purpose**: Fix validation errors
+### Stage 8: QA/Repair (Agent F) - ENHANCED
 
-**Trigger**: Validation failures
+**Purpose**: Improve workflow quality and fix validation issues
+
+**Trigger**: Health score < 70 OR validation errors (ENHANCED - previously only on hard errors)
 
 **Input**:
-- Failed workflow JSON
-- List of validation errors
+- Workflow JSON
+- Advanced validation result with errors, warnings, suggestions, health score
 
 **Process**:
-1. LLM analyzes errors
-2. Generates corrections
-3. Re-validates
+1. **Validate and suggest** using advanced validator
+2. LLM analyzes comprehensive validation report
+3. Generates targeted improvements
+4. Re-validates with health scoring
+5. Repeat up to 3 times until health ≥ 70
 
 **Max Attempts**: 3
+
+**Repair Strategy** (ENHANCED):
+- **Hard errors** (blocking): Fix immediately
+- **Warnings** (quality issues): Improve if health < 70
+- **Suggestions** (best practices): Apply if feasible
+- **Health-based threshold**: Must reach ≥ 70 (previously just "valid")
 
 **Common Fixes**:
 - Add missing required fields
 - Correct node ID references
 - Fix parameter types
 - Repair connection structure
+- **Add error handling nodes** (NEW)
+- **Improve expression syntax** (NEW)
+- **Add retry logic** (NEW)
+- **Fix topology issues** (cycles, dangling nodes) (NEW)
 
 **Agent Location**: `backend/app/agents/agent_f_qa_repair.py`
 
-**Key Features**:
+**Key Features** (ENHANCED):
+- **validate_and_suggest()** method with advanced validation (NEW)
+- **Health-based repair decisions** (NEW)
 - Error-specific repairs
 - Multiple repair attempts
 - Preserves valid parts of workflow
+- **Proactive quality improvements** beyond just fixing errors (NEW)
 
 ### Stage 9: n8n Staging
 
@@ -468,21 +583,69 @@ Users can:
 2. Try different prompt
 3. Manually edit in n8n UI
 
+## Planning Mode (NEW)
+
+**Purpose**: Generate only a plan without building the full workflow
+
+**Endpoint**: `POST /api/v1/workflows/plan`
+
+**Pipeline**: G → A → B → C (stops here)
+
+**Use Cases**:
+1. Get user approval before committing resources
+2. Preview workflow structure without full generation
+3. Iterate on requirements before building
+4. Reduce wasted generation time for rejected workflows
+
+**Process**:
+1. Agent G: Optimize prompt
+2. Agent A: Parse intent
+3. Agent B: Select nodes with template matching
+4. Agent C: Create human-readable plan
+5. Return plan to user with status `awaiting_confirmation`
+
+**User Actions After Planning**:
+- **Review** optimized prompt, template used, and plan summary
+- **Confirm**: Call `/api/v1/workflows/confirm` to continue D→E→F pipeline
+- **Cancel**: Discard plan
+- **Modify**: Submit new planning request with adjusted prompt
+
+**Benefits**:
+- Faster iteration on requirements
+- Lower resource usage for exploratory requests
+- Better user visibility into what will be built
+- Template transparency before committing
+
+**Response Includes**:
+- Optimized prompt and confidence score
+- Template used (if any) and match confidence
+- Human-readable plan summary
+- Required services and estimated complexity
+
 ## Performance
 
 ### Typical Timeline
 
-| Stage | Duration |
+| Stage | Duration (Enhanced) |
 |-------|----------|
+| Agent G | 2-3s (NEW) |
 | Agent A | 2-3s |
-| Agent B | 3-5s |
+| Agent B (with templates) | 2-4s (1-2s faster with high-confidence template) |
 | Agent C | 2-3s |
 | User Confirmation | Variable |
 | Agent D | 4-6s |
 | Agent E | 5-10s |
-| Validation | <1s |
+| Advanced Validation | 1-2s (more thorough) |
+| Agent F (if needed) | 5-15s per attempt |
 | n8n Staging | 1-2s |
-| **Total** | **17-30s** (excluding user confirmation) |
+| **Total (Full Pipeline)** | **19-35s** (excluding user confirmation) |
+| **Total (Planning Mode)** | **8-13s** (G→A→B→C only) |
+
+### Performance Improvements (8nodes-inspired)
+
+1. **Template Matching**: 1-2s faster for common patterns (confidence ≥ 75%)
+2. **Planning Mode**: 60-70% faster for exploratory requests
+3. **Health Scoring**: Proactive quality → fewer repair iterations
 
 ### Optimization Tips
 
@@ -493,7 +656,37 @@ Users can:
 
 ## API Endpoints
 
-### Generate Workflow
+### Planning Mode (NEW)
+
+```bash
+POST /api/v1/workflows/plan
+```
+
+Body:
+```json
+{
+  "prompt": "Send daily email with Gmail unread count",
+  "recipe_type": "inbox_automation"
+}
+```
+
+Response:
+```json
+{
+  "workflow_id": 123,
+  "status": "awaiting_confirmation",
+  "optimized_prompt": "Create a workflow that triggers daily at 9 AM UTC...",
+  "prompt_confidence": 75,
+  "template_used": "Daily Email Digest",
+  "template_confidence": 82,
+  "human_readable_plan": "This workflow checks Gmail daily at 9 AM and sends an email summary...",
+  "health_score": null,
+  "required_credentials": null,
+  "created_at": "2025-11-15T10:30:00Z"
+}
+```
+
+### Generate Workflow (Full Pipeline)
 
 ```bash
 POST /api/v1/workflows/generate
@@ -526,11 +719,12 @@ Body:
 ```json
 {
   "workflow_id": 123,
-  "confirmed": true
+  "confirmed": true,
+  "feedback": "Looks good!"
 }
 ```
 
-### Get Status
+### Get Status (ENHANCED)
 
 ```bash
 GET /api/v1/workflows/123
@@ -541,11 +735,27 @@ Response:
 {
   "workflow_id": 123,
   "status": "staged_in_n8n",
-  "human_readable_plan": "...",
+  "optimized_prompt": "Create a workflow that triggers daily at 9 AM UTC...",
+  "prompt_confidence": 75,
+  "template_used": "Daily Email Digest",
+  "template_confidence": 82,
+  "human_readable_plan": "This workflow checks Gmail daily...",
+  "health_score": 87,
+  "required_credentials": ["gmail_oauth2"],
   "final_workflow_json": {...},
-  "n8n_workflow_id": "abc-123"
+  "n8n_workflow_id": "abc-123",
+  "created_at": "2025-11-15T10:30:00Z",
+  "updated_at": "2025-11-15T10:30:45Z"
 }
 ```
+
+### List Workflows (ENHANCED)
+
+```bash
+GET /api/v1/workflows?skip=0&limit=50
+```
+
+Returns array of workflow status responses with all enhanced metadata.
 
 ### Activate Workflow
 
@@ -555,7 +765,7 @@ POST /api/v1/workflows/123/activate
 
 ## Database Schema
 
-### workflow_generations table
+### workflow_generations table (ENHANCED)
 
 ```sql
 CREATE TABLE workflow_generations (
@@ -565,14 +775,20 @@ CREATE TABLE workflow_generations (
   status VARCHAR(50) NOT NULL,
 
   -- Agent outputs
+  optimized_prompt TEXT,                    -- NEW: Agent G output
+  prompt_confidence INTEGER,                -- NEW: 0-100 from Agent G
   parsed_intent JSONB,
   node_plan JSONB,
+  template_used VARCHAR(255),               -- NEW: Template name if used
+  template_confidence INTEGER,              -- NEW: 0-100 template match score
   human_readable_plan TEXT,
   workflow_skeleton JSONB,
   final_workflow_json JSONB,
 
   -- Validation
   validation_errors JSONB,
+  health_score INTEGER,                     -- NEW: 0-100 from advanced validator
+  required_credentials JSONB,               -- NEW: List of required credentials
   repair_attempts INTEGER DEFAULT 0,
 
   -- n8n integration
@@ -586,6 +802,14 @@ CREATE TABLE workflow_generations (
   error_message TEXT
 );
 ```
+
+**New Fields** (8nodes-inspired):
+- `optimized_prompt`: Agent G's improved version of user prompt
+- `prompt_confidence`: How confident Agent G is in understanding (0-100)
+- `template_used`: Name of template if pattern matching succeeded
+- `template_confidence`: Template match score (0-100)
+- `health_score`: Comprehensive workflow quality score (0-100)
+- `required_credentials`: List of credential types needed for activation
 
 ## Extending the Pipeline
 
@@ -658,12 +882,21 @@ async def call_agent_with_retry(agent, input_data):
 
 ## Future Enhancements
 
+### Completed (8nodes-inspired upgrades)
+1. ✅ **Template library**: Pre-built workflows for common patterns (5 built-in templates)
+2. ✅ **Planning mode**: Preview before building (POST /api/v1/workflows/plan)
+3. ✅ **Advanced validation**: Health scoring and comprehensive checks
+4. ✅ **Prompt optimization**: Agent G refines vague prompts
+
+### Planned
 1. **Streaming responses**: Show agent progress in real-time
 2. **Workflow editing**: "Add a Slack notification to step 3"
-3. **Template library**: Pre-built workflows for common patterns
-4. **Multi-LLM**: Use different models for different agents
-5. **Auto-testing**: Automatically test workflows before staging
-6. **Learning**: Improve based on user corrections
+3. **Multi-LLM**: Use different models for different agents (Kimi K2 for complex, smaller for simple)
+4. **Auto-testing**: Automatically test workflows before staging
+5. **Learning**: Improve based on user corrections and feedback
+6. **Template expansion**: Community-contributed templates
+7. **Visual plan editor**: Drag-and-drop node arrangement before generation
+8. **Workflow versioning**: Track changes and rollback support
 
 ## References
 

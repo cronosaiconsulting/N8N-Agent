@@ -5,6 +5,7 @@ from .agent_c_planner import HumanReadablePlannerAgent
 from .agent_d_skeleton import SkeletonGeneratorAgent
 from .agent_e_parameter_filler import ParameterFillerAgent
 from .agent_f_qa_repair import QARepairAgent
+from .agent_g_prompt_optimizer import PromptOptimizerAgent
 
 __all__ = [
     "IntentParserAgent",
@@ -13,4 +14,5 @@ __all__ = [
     "SkeletonGeneratorAgent",
     "ParameterFillerAgent",
     "QARepairAgent",
+    "PromptOptimizerAgent",
 ]

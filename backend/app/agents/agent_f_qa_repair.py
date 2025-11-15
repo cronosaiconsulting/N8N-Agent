@@ -1,11 +1,12 @@
 """
 Agent F: QA / Repair Agent
-Validates and repairs workflow JSON.
+Validates and repairs workflow JSON with advanced validation.
 """
 from typing import Dict, Any, List
 from langchain.prompts import ChatPromptTemplate
 from app.schemas.workflow import WorkflowSkeleton
 from app.services.llm_client import LLMClient
+from app.validation.advanced_validator import validate_workflow_advanced
 import logging
 import json
 
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 class QARepairAgent:
-    """Agent F: Quality assurance and repair for workflows."""
+    """Agent F: Quality assurance and repair for workflows with advanced validation."""
 
     def __init__(self, llm_client: LLMClient):
         self.llm_client = llm_client
@@ -100,56 +101,73 @@ Return the complete corrected workflow JSON.""")
         workflow: WorkflowSkeleton
     ) -> Dict[str, Any]:
         """
-        Validate workflow and suggest improvements (even if no errors).
+        Validate workflow using advanced validator and LLM review.
 
         Args:
             workflow: The workflow to validate
 
         Returns:
-            Dict with validation results and suggestions
+            Dict with:
+            - is_valid: bool
+            - errors: List[str]
+            - warnings: List[str]
+            - suggestions: List[str]
+            - health_score: int
+            - required_credentials: List[str]
         """
-        template = ChatPromptTemplate.from_messages([
-            ("system", """You are an n8n workflow quality reviewer.
-Analyze the workflow and provide:
-1. Validation status (valid/invalid)
-2. List of errors (if any)
-3. List of warnings (best practice violations)
-4. Suggestions for improvement
+        # First, use advanced validator for comprehensive checks
+        validation_result = validate_workflow_advanced(workflow)
 
-Return a JSON object with these fields:
-{
-  "is_valid": boolean,
-  "errors": [list of error strings],
-  "warnings": [list of warning strings],
-  "suggestions": [list of improvement suggestions]
-}"""),
-            ("user", """Review this workflow:
+        # If there are critical errors, return immediately
+        if not validation_result["is_valid"]:
+            return validation_result
+
+        # If no critical errors, optionally get LLM suggestions for improvements
+        if validation_result["health_score"] < 90:
+            template = ChatPromptTemplate.from_messages([
+                ("system", """You are an n8n workflow quality reviewer.
+The workflow has passed basic validation but could be improved.
+
+Current health score: {health_score}/100
+Current warnings: {warnings}
+
+Provide 2-3 actionable suggestions to improve this workflow.
+Focus on:
+- Error handling
+- Retry logic
+- Best practices
+- Performance
+- Maintainability
+
+Return ONLY a JSON array of suggestion strings."""),
+                ("user", """Review this workflow:
 
 {workflow_json}
 
-Provide your analysis.""")
-        ])
+Provide improvement suggestions as a JSON array.""")
+            ])
 
-        workflow_json = json.dumps(workflow.model_dump(), indent=2)
-        messages = template.format_messages(workflow_json=workflow_json)
+            workflow_json = json.dumps(workflow.model_dump(), indent=2)
+            messages = template.format_messages(
+                workflow_json=workflow_json,
+                health_score=validation_result["health_score"],
+                warnings=", ".join(validation_result["warnings"]) or "None"
+            )
 
-        llm = self.llm_client.get_chat_model(temperature=0.2)
-        response = await llm.ainvoke(messages)
+            llm = self.llm_client.get_chat_model(temperature=0.3)
+            response = await llm.ainvoke(messages)
 
-        try:
-            content = response.content
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
+            try:
+                content = response.content
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0].strip()
+                elif "```" in content:
+                    content = content.split("```")[1].split("```")[0].strip()
 
-            result = json.loads(content)
-            return result
-        except Exception as e:
-            logger.warning(f"Failed to parse validation response: {e}")
-            return {
-                "is_valid": True,
-                "errors": [],
-                "warnings": [],
-                "suggestions": []
-            }
+                llm_suggestions = json.loads(content)
+                if isinstance(llm_suggestions, list):
+                    validation_result["suggestions"].extend(llm_suggestions)
+            except Exception as e:
+                logger.warning(f"Failed to parse LLM suggestions: {e}")
+
+        return validation_result

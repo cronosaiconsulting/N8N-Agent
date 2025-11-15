@@ -1,13 +1,15 @@
 """
 Agent B: Node & Pattern Selector
-Selects appropriate n8n nodes based on parsed intent.
+Selects appropriate n8n nodes based on parsed intent with template matching.
 """
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from langchain.prompts import ChatPromptTemplate
 from langchain.output_parsers import PydanticOutputParser
 from app.schemas.workflow import ParsedIntent, NodePlan
 from app.services.llm_client import LLMClient
 from app.services.kb_client import KBClient
+from app.templates.template_loader import load_all_templates
+from app.templates.template_matcher import TemplateMatcher
 import logging
 import json
 
@@ -15,35 +17,95 @@ logger = logging.getLogger(__name__)
 
 
 class NodeSelectorAgent:
-    """Agent B: Selects n8n nodes and patterns based on intent."""
+    """Agent B: Selects n8n nodes and patterns based on intent with template matching."""
 
     def __init__(self, llm_client: LLMClient, kb_client: KBClient):
         self.llm_client = llm_client
         self.kb_client = kb_client
         self.parser = PydanticOutputParser(pydantic_object=NodePlan)
 
-    async def select_nodes(self, parsed_intent: ParsedIntent) -> NodePlan:
+        # Load templates
+        try:
+            templates = load_all_templates()
+            self.template_matcher = TemplateMatcher(templates)
+            logger.info(f"Loaded {len(templates)} workflow templates")
+        except Exception as e:
+            logger.warning(f"Failed to load templates: {e}")
+            self.template_matcher = TemplateMatcher([])
+
+    async def select_nodes(
+        self, parsed_intent: ParsedIntent, use_templates: bool = True
+    ) -> Dict[str, Any]:
         """
-        Select appropriate n8n nodes based on intent.
+        Select appropriate n8n nodes based on intent with optional template matching.
 
         Args:
             parsed_intent: Structured intent from Agent A
+            use_templates: Whether to try template matching first
 
         Returns:
-            NodePlan with selected nodes and connections
+            Dict with:
+            - node_plan: NodePlan object
+            - template_used: Optional template info
+            - template_confidence: Match score if template used
         """
         logger.info("Agent B: Selecting nodes and patterns")
 
-        # Retrieve relevant n8n node documentation
+        template_info = None
+        template_confidence = 0.0
+
+        # Try template matching first
+        if use_templates and self.template_matcher.templates:
+            match_result = self.template_matcher.find_best_match(
+                parsed_intent, threshold=0.6
+            )
+
+            if match_result:
+                template, confidence = match_result
+                logger.info(
+                    f"Found matching template: {template.name} "
+                    f"(confidence: {confidence:.2f})"
+                )
+
+                # If confidence is high, use template as base
+                if confidence >= 0.75:
+                    # Extract node plan from template
+                    plan = self._extract_plan_from_template(template)
+                    return {
+                        "node_plan": plan,
+                        "template_used": template.name,
+                        "template_confidence": confidence,
+                        "customization_needed": template.customization_points
+                    }
+
+                # Medium confidence: use template as reference
+                template_info = {
+                    "name": template.name,
+                    "confidence": confidence,
+                    "description": template.description
+                }
+
+        # Generate node plan with LLM (with optional template context)
         context_docs = await self._retrieve_relevant_docs(parsed_intent)
 
+        # Add template context if available
+        template_context = ""
+        if template_info:
+            template_context = f"""
+
+Reference Template (confidence: {template_info['confidence']:.2f}):
+Name: {template_info['name']}
+Description: {template_info['description']}
+
+Consider this template as inspiration but adapt to the specific requirements."""
+
         # Create prompt
-        template = ChatPromptTemplate.from_messages([
+        template_prompt = ChatPromptTemplate.from_messages([
             ("system", """You are an expert in n8n workflow automation.
 Given a structured intent, select the appropriate n8n nodes and define their connections.
 
 Available n8n node context:
-{context}
+{context}{template_context}
 
 Guidelines:
 - Choose specific n8n node types (e.g., "n8n-nodes-base.httpRequest", "n8n-nodes-base.gmail")
@@ -64,8 +126,9 @@ Create a comprehensive node plan.""")
         ])
 
         # Format messages
-        messages = template.format_messages(
+        messages = template_prompt.format_messages(
             context=context_docs,
+            template_context=template_context,
             triggers=", ".join(parsed_intent.triggers) or "None",
             actions=", ".join(parsed_intent.actions) or "None",
             conditions=", ".join(parsed_intent.conditions) or "None",
@@ -84,7 +147,13 @@ Create a comprehensive node plan.""")
         try:
             plan = self.parser.parse(response.content)
             logger.info(f"Agent B: Selected {len(plan.nodes)} nodes")
-            return plan
+
+            return {
+                "node_plan": plan,
+                "template_used": template_info['name'] if template_info else None,
+                "template_confidence": template_info['confidence'] if template_info else 0.0,
+                "customization_needed": []
+            }
         except Exception as e:
             logger.error(f"Failed to parse node plan: {e}")
             # Fallback parsing
@@ -96,10 +165,59 @@ Create a comprehensive node plan.""")
                     content = content.split("```")[1].split("```")[0].strip()
 
                 data = json.loads(content)
-                return NodePlan(**data)
+                plan = NodePlan(**data)
+
+                return {
+                    "node_plan": plan,
+                    "template_used": None,
+                    "template_confidence": 0.0,
+                    "customization_needed": []
+                }
             except Exception as fallback_error:
                 logger.error(f"Fallback parsing failed: {fallback_error}")
                 raise
+
+    def _extract_plan_from_template(self, template) -> NodePlan:
+        """Extract a NodePlan from a workflow template."""
+        workflow = template.template_json
+
+        # Extract nodes
+        nodes = []
+        for node in workflow.get("nodes", []):
+            nodes.append({
+                "id": node["id"],
+                "type": node["type"],
+                "role": self._infer_node_role(node),
+                "operation": node.get("parameters", {}).get("operation")
+            })
+
+        # Extract edges from connections
+        edges = []
+        connections = workflow.get("connections", {})
+        for source, outputs in connections.items():
+            for output_type, conn_lists in outputs.items():
+                for conn_list in conn_lists:
+                    for conn in conn_list:
+                        edges.append({
+                            "from": source,
+                            "to": conn["node"],
+                            "output": output_type
+                        })
+
+        return NodePlan(nodes=nodes, edges=edges, description=template.description)
+
+    def _infer_node_role(self, node: Dict[str, Any]) -> str:
+        """Infer the role of a node from its type."""
+        node_type = node.get("type", "")
+
+        if "trigger" in node_type.lower():
+            return "trigger"
+        elif "code" in node_type.lower() or "function" in node_type.lower():
+            return "transform"
+        elif "if" in node_type.lower() or "switch" in node_type.lower():
+            return "condition"
+        else:
+            return "action"
 
     async def _retrieve_relevant_docs(self, intent: ParsedIntent) -> str:
         """Retrieve relevant n8n documentation from knowledge base."""

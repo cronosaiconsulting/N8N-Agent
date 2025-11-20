@@ -10,10 +10,13 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     # LLM Configuration
-    llm_provider: str = "openrouter"  # openrouter, moonshot, custom_openai
+    llm_provider: str = "openrouter"  # openrouter, moonshot, atlascloud, custom_openai
     llm_api_base: str = "https://openrouter.ai/api/v1"
     llm_api_key: str
     llm_model_name: str = "moonshotai/kimi-k2-thinking"
+
+    # TOON Format (Token-Oriented Object Notation) for 30-60% token savings
+    use_toon_format: bool = False  # Enable TOON formatting for structured data
 
     # n8n Integration
     n8n_base_url: str
